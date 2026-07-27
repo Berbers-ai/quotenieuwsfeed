@@ -502,7 +502,29 @@ const PROXIES = [
       return parseXML(j.contents || '');
     }
   },
-  // Proxy 3: corsproxy.io — geeft raw XML
+  // Proxy 3: codetabs — geeft raw XML, andere infrastructuur dan de rest
+  // (extra vangnet: elke proxy hierboven is een gratis publiek dienstje
+  // met eigen rate-limits, dus meer onafhankelijke opties = hogere kans
+  // dat er minstens één doorkomt binnen een 5-minuten ververscyclus)
+  {
+    name: 'codetabs',
+    build: url => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
+    parse: async res => {
+      const text = await res.text();
+      return parseXML(text);
+    }
+  },
+  // Proxy 4: allorigins raw-variant — los van de /get-variant hierboven,
+  // vaak beschikbaar wanneer /get zelf een rate-limit teruggeeft
+  {
+    name: 'allorigins-raw',
+    build: url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+    parse: async res => {
+      const text = await res.text();
+      return parseXML(text);
+    }
+  },
+  // Proxy 5: corsproxy.io — geeft raw XML
   {
     name: 'corsproxy',
     build: url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
@@ -586,7 +608,7 @@ async function fetchWithTimeout(url, ms) {
   } catch(e) { clearTimeout(timer); throw e; }
 }
 
-async function loadFeed(source) {
+async function loadFeed(source, prevItems) {
   let lastErr = null;
   for (const proxy of PROXIES) {
     try {
@@ -603,6 +625,12 @@ async function loadFeed(source) {
     }
   }
   console.warn(`[${source.name}] Alle proxies gefaald:`, lastErr?.message);
+  // Eerder geladen nieuws niet weggooien om een tijdelijke proxy-storing —
+  // toon het laatst bekende resultaat met een "verouderd" indicatie i.p.v.
+  // een harde foutmelding die net-geladen koppen laat verdwijnen.
+  if (prevItems && prevItems.length > 0) {
+    return { ...source, items: prevItems, status: 'stale' };
+  }
   return { ...source, items: [], status: 'error' };
 }
 
@@ -640,7 +668,7 @@ function fmt(date) {
   return date.toLocaleTimeString('nl-NL', { hour:'2-digit', minute:'2-digit' });
 }
 function totalItems() { return feeds.reduce((a,f) => a + f.items.length, 0); }
-function loadedCount() { return feeds.filter(f => f.status === 'ok' || f.status === 'empty').length; }
+function loadedCount() { return feeds.filter(f => f.status === 'ok' || f.status === 'empty' || f.status === 'stale').length; }
 
 // ══════════════════════════════════════════════════════════════
 //  RENDER
@@ -824,6 +852,7 @@ function renderMain() {
 function renderCard(f) {
   const isLoading = f.status === 'loading';
   const isError   = f.status === 'error';
+  const isStale   = f.status === 'stale';
   const show      = Math.min(showCount[f.name] || INIT_SHOW, f.items.length);
   const hasMore   = show < f.items.length;
   const expanded  = (showCount[f.name] || INIT_SHOW) > INIT_SHOW;
@@ -833,6 +862,7 @@ function renderCard(f) {
   let badge = '';
   if (isLoading) badge = `<span style="width:8px;height:8px;border-radius:50%;background:#f59e0b;display:inline-block;animation:blink 1s infinite"></span>`;
   else if (isError) badge = `<span style="font-family:'DM Mono',monospace;font-size:11px;color:#ef4444;font-weight:700" title="Feed niet bereikbaar">✕</span>`;
+  else if (isStale) badge = `<span class="card-badge" style="color:#f59e0b" title="Laatste ververspoging mislukt — toont de meest recente bekende koppen">⚠ ${show}/${f.items.length}</span>`;
   else badge = `<span class="card-badge">${show}/${f.items.length}</span>`;
 
   // body
@@ -906,18 +936,24 @@ async function fetchAll() {
   updateRing();
 
   // Reset naar loading, maar behoud al geladen items zodat de UI niet leeg wordt
-  feeds = SOURCES.map((s, i) => ({ ...s, items: feeds[i]?.items || [], status: 'loading' }));
+  const prevFeeds = feeds;
+  feeds = SOURCES.map((s, i) => ({ ...s, items: prevFeeds[i]?.items || [], status: 'loading' }));
   render();
 
   await Promise.allSettled(
-    SOURCES.map((src, idx) =>
-      loadFeed(src).then(result => {
-        feeds[idx] = result;
-        showCount[src.name] = Math.min(showCount[src.name] || INIT_SHOW, result.items.length || INIT_SHOW);
-        renderMain();
-        renderStats();
-      })
-    )
+    SOURCES.map((src, idx) => {
+      // kleine gespreide start i.p.v. alle 14 tegelijk op dezelfde proxy
+      // afvuren — voorkomt onnodig snel tegen rate-limits aanlopen
+      const stagger = new Promise(r => setTimeout(r, idx * 150));
+      return stagger
+        .then(() => loadFeed(src, prevFeeds[idx]?.items))
+        .then(result => {
+          feeds[idx] = result;
+          showCount[src.name] = Math.min(showCount[src.name] || INIT_SHOW, result.items.length || INIT_SHOW);
+          renderMain();
+          renderStats();
+        });
+    })
   );
 
   fetching = false;
