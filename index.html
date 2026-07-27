@@ -454,12 +454,22 @@ const MEMBERS = [
   { name:'Marcel van Poecke',  cat:'Ondernemers & Investeerders' },
 ];
 
+// "Familie Blokker" komt bijna nooit letterlijk zo in een kop voor —
+// artikelen schrijven gewoon "Blokker". Voor familie-vermeldingen zoeken
+// we daarom op de kernnaam i.p.v. de volledige weergavenaam.
+function searchTermFor(name) {
+  return name
+    .replace(/^Familie\s+/i, '')
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .trim();
+}
+
 function googleNewsRssUrl(name) {
-  const q = encodeURIComponent('"' + name.replace(/\s*\([^)]*\)\s*/g, ' ').trim() + '"');
+  const q = encodeURIComponent('"' + searchTermFor(name) + '"');
   return `https://news.google.com/rss/search?q=${q}&hl=nl&gl=NL&ceid=NL:nl`;
 }
 function googleNewsSearchUrl(name) {
-  const q = encodeURIComponent('"' + name.replace(/\s*\([^)]*\)\s*/g, ' ').trim() + '"');
+  const q = encodeURIComponent('"' + searchTermFor(name) + '"');
   return `https://news.google.com/search?q=${q}&hl=nl&gl=NL&ceid=NL:nl`;
 }
 
@@ -469,6 +479,21 @@ const SOURCES = MEMBERS.map(m => ({
   rss:  googleNewsRssUrl(m.name),
   url:  googleNewsSearchUrl(m.name),
 }));
+
+// Onafhankelijk vangnet: als Google News (via de proxy's) een keer volledig
+// faalt of niets relevants oplevert, doorzoeken we ook een handvol grote
+// NL-nieuwsfeeds rechtstreeks op de ledennamen. Andere bronhosts dan
+// news.google.com, dus een ander single point of failure.
+const GENERAL_FEEDS = [
+  { name:'NOS',          rss:'https://feeds.nos.nl/nosnieuwsalgemeen' },
+  { name:'De Telegraaf', rss:'https://www.telegraaf.nl/rss' },
+  { name:'AD',           rss:'https://www.ad.nl/home/rss.xml' },
+  { name:'Trouw',        rss:'https://www.trouw.nl/voorpagina/rss.xml' },
+  { name:'NRC',          rss:'https://www.nrc.nl/rss/' },
+  { name:'Het Parool',   rss:'https://www.parool.nl/voorpagina/rss.xml' },
+  { name:'FD',           rss:'https://fd.nl/?rss' },
+  { name:'RTL Nieuws',   rss:'https://www.rtlnieuws.nl/rss.xml' },
+];
 
 // ══════════════════════════════════════════════════════════════
 //  PROXY WATERVAL  — probeert elke proxy op volgorde
@@ -928,6 +953,23 @@ function renderCard(f) {
 //  FEED LOADER
 // ══════════════════════════════════════════════════════════════
 let fetching = false;
+let generalPool = [];
+
+async function loadGeneralPool() {
+  const settled = await Promise.allSettled(
+    GENERAL_FEEDS.map((gf, idx) =>
+      new Promise(r => setTimeout(r, idx * 150))
+        .then(() => loadFeed(gf))
+        .then(result => (result.items || []).map(i => ({ ...i, source: i.source || gf.name })))
+    )
+  );
+  generalPool = settled.filter(r => r.status === 'fulfilled').flatMap(r => r.value);
+}
+
+function matchesFromGeneralPool(name) {
+  const term = searchTermFor(name).toLowerCase();
+  return generalPool.filter(i => i.title.toLowerCase().includes(term));
+}
 
 async function fetchAll() {
   if (fetching) return;
@@ -939,6 +981,8 @@ async function fetchAll() {
   const prevFeeds = feeds;
   feeds = SOURCES.map((s, i) => ({ ...s, items: prevFeeds[i]?.items || [], status: 'loading' }));
   render();
+
+  const generalPromise = loadGeneralPool();
 
   await Promise.allSettled(
     SOURCES.map((src, idx) => {
@@ -955,6 +999,27 @@ async function fetchAll() {
         });
     })
   );
+
+  // Vul aan met treffers uit de algemene NL-feeds — onafhankelijk van of
+  // Google News voor deze persoon iets (of iets bruikbaars) opleverde
+  await generalPromise;
+  SOURCES.forEach((src, idx) => {
+    const matches = matchesFromGeneralPool(src.name);
+    if (matches.length === 0) return;
+    const seenLinks = new Set(feeds[idx].items.map(i => i.link));
+    const newOnes = [];
+    for (const m of matches) {
+      if (seenLinks.has(m.link)) continue;
+      seenLinks.add(m.link);
+      newOnes.push(m);
+    }
+    if (newOnes.length === 0) return;
+    const merged = [...feeds[idx].items, ...newOnes].sort((a, b) => b.date - a.date);
+    feeds[idx] = { ...feeds[idx], items: merged, status: 'ok' };
+    showCount[src.name] = Math.min(showCount[src.name] || INIT_SHOW, merged.length || INIT_SHOW);
+  });
+  renderMain();
+  renderStats();
 
   fetching = false;
 }
